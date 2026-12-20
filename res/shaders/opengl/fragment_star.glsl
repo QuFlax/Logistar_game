@@ -1,10 +1,10 @@
 #version 460 core
 
-in vec2 v_uv;
-in vec2 v_pixelSize;
-in float v_time;
+layout (location = 0) in vec2 v_uv;
+layout (location = 1) in vec4 inColor;      // A = time, packed 0..1 -> 0..60 s
+layout (location = 2) in vec2 v_pixelSize;  // star size in pixels
 
-out vec4 FragColor;
+layout (location = 0) out vec4 FragColor;
 
 const vec3 COLOR_CORE    = vec3(1.00, 0.95, 0.80);
 const vec3 COLOR_SURFACE = vec3(1.00, 0.50, 0.05);
@@ -45,6 +45,7 @@ float fbm(vec3 p) {
 }
 
 void main() {
+    float v_time = inColor.a * 60.0;
     vec2 normalizedCoords = v_uv * 2.0 - 1.0;
     float centerDistance = length(normalizedCoords);
     float relativeRadius = centerDistance / STAR_RADIUS;
