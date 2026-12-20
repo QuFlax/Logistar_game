@@ -1,5 +1,4 @@
 #pragma once
-#include <vector>
 #include <SDL3/SDL.h>
 #include "render_backend.hpp"
 
@@ -9,16 +8,6 @@ class GPUBackend final : public RenderBackend {
     struct Texture {
         SDL_GPUTexture* texture = nullptr;
         SDL_GPUSampler* sampler = nullptr;
-    };
-    struct DrawCommand {
-        RenderTarget target;
-        SDL_GPUGraphicsPipeline* pipeline;
-        const Texture* texture;
-        float view[16];
-        SDL_Rect scissor;
-        bool scissorOn;
-        uint32_t firstVertex;
-        uint32_t spriteCount;
     };
     SDL_GPUDevice* device;
     SDL_Window* window;
@@ -31,14 +20,20 @@ class GPUBackend final : public RenderBackend {
     SDL_GPUBuffer* indexBuffer = nullptr;
     SDL_GPUBuffer* vertexBuffer = nullptr;
     SDL_GPUTransferBuffer* vertexTransfer = nullptr;
-    uint32_t vertexCapacity = 0;
-    //
-    std::vector<Vertex> frameVertices;
-    std::vector<DrawCommand> commands;
+    uint32_t vertexCapacity = 0; // bytes, same for vertexBuffer and vertexTransfer
+    // current frame
+    SDL_GPUCommandBuffer* frameCmd = nullptr;   // between beginFrame and endFrame
+    SDL_GPURenderPass* pass = nullptr;          // open pass in frameCmd
+    RenderTarget passTarget = RenderTarget::screen;
+    SDL_GPUGraphicsPipeline* boundPipeline = nullptr;
+    bool sceneCleared = false;
+    Vertex* mappedVertices = nullptr;           // vertexTransfer while it is mapped
+    uint32_t vertexCount = 0;                   // vertices written since the last upload
+    // state set by Renderer, used by the next drawSprites
     RenderTarget target = RenderTarget::screen;
     SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
     const Texture* texture = nullptr;
-    float view[16] = {};
+    float view[4] = { 1.f, 1.f, 0.f, 0.f };
     SDL_Rect scissor = {};
     bool scissorOn = false;
 public:
@@ -52,7 +47,7 @@ public:
     void setRenderTarget(const RenderTarget newTarget) final { target = newTarget; }
     void setProgram(const uintptr_t newProgram, const Pipeline&) final { currentPipeline = reinterpret_cast<SDL_GPUGraphicsPipeline*>(newProgram); }
     void setTexture(const uintptr_t newTexture) final { texture = reinterpret_cast<const Texture*>(newTexture); }
-    void setView(const float (&matrix)[16]) final;
+    void setView(const float (&newView)[4]) final;
     void setScissor(const bool enabled, const IntPoint pos, const IntPoint scissorSize) final;
     void drawSprites(const Vertex* vertices, const size_t spriteCount) final;
     Image readPixels() final;
@@ -66,8 +61,11 @@ private:
     void createTargets(const IntPoint newSize);
     void destroyTargets();
     void clearTexture(SDL_GPUTexture* clearedTexture);
-    void uploadVertices(SDL_GPUCommandBuffer* cmd);
-    void drawRange(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, size_t first, size_t last);
+    void mapVertices();
+    void submitVertices();
+    void ensurePass();
+    void endPass();
+    void flushChunk();
     SDL_GPUSampler* createSampler(const ScaleMode minFilter, const ScaleMode magFilter,
         const WrapMode wrapMode, const float maxAnisotropy);
     SDL_GPUShader* loadShader(const std::filesystem::path& glslPath, const SDL_GPUShaderStage stage, const uint32_t samplers);
