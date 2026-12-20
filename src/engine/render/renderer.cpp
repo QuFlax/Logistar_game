@@ -68,20 +68,14 @@ void Renderer::setShaderProgram(const ShaderProgram& shaderProgram) {
 
 void Renderer::setView(const float scale, const FloatPoint translation) {
     flush();
-    float view[16] = {
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f
+    // Pixels -> clip space [-1, 1], y down. Shader: clip = pos * view.xy + view.zw
+    const float sx = 2.0f * scale / viewportSize.x;
+    const float sy = -2.0f * scale / viewportSize.y;
+    const float view[4] = {
+        sx, sy,
+        -1.0f - translation.x * sx,
+         1.0f - translation.y * sy,
     };
-
-    view[0] = (2.0f * scale) / viewportSize.x;
-    view[5] = (-2.0f * scale) / viewportSize.y;
-    view[10] = -1.0f;
-
-    view[12] = -1.0f + (-2.0f * translation.x / viewportSize.x) * scale;
-    view[13] =  1.0f - (-2.0f * translation.y / viewportSize.y) * scale;
-
     backend->setView(view);
 }
 
