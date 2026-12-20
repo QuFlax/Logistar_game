@@ -18,7 +18,7 @@ public:
     void setRenderTarget(const RenderTarget target) final;
     void setProgram(const uintptr_t program, const Pipeline& pipeline) final;
     void setTexture(const uintptr_t texture) final;
-    void setView(const float (&matrix)[16]) final;
+    void setView(const float (&view)[4]) final;
     void setScissor(const bool enabled, const IntPoint pos, const IntPoint size) final;
     void drawSprites(const Vertex* vertices, const size_t spriteCount) final;
     Image readPixels() final;
