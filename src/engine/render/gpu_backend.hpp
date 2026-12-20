@@ -1,6 +1,4 @@
 #pragma once
-#include <map>
-#include <tuple>
 #include <vector>
 #include <SDL3/SDL.h>
 #include "render_backend.hpp"
@@ -26,8 +24,6 @@ class GPUBackend final : public RenderBackend {
         uint32_t firstVertex;
         uint32_t spriteCount;
     };
-    using SamplerKey = std::tuple<ScaleMode, ScaleMode, WrapMode, float>;
-
     SDL_GPUDevice* device;
     SDL_Window* window;
     IntPoint size;
@@ -40,7 +36,6 @@ class GPUBackend final : public RenderBackend {
     SDL_GPUBuffer* vertexBuffer = nullptr;
     SDL_GPUTransferBuffer* vertexTransfer = nullptr;
     uint32_t vertexCapacity = 0;
-    std::map<SamplerKey, SDL_GPUSampler*> samplerCache;
     //
     std::vector<Vertex> frameVertices;
     std::vector<DrawCommand> commands;
@@ -76,8 +71,8 @@ private:
     void destroyTargets();
     void clearTexture(SDL_GPUTexture* clearedTexture);
     void uploadVertices(SDL_GPUCommandBuffer* cmd);
-    void drawRange(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, size_t first, size_t last, RenderTarget passTarget);
-    SDL_GPUSampler* getSampler(const ScaleMode minFilter, const ScaleMode magFilter,
+    void drawRange(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, size_t first, size_t last);
+    SDL_GPUSampler* createSampler(const ScaleMode minFilter, const ScaleMode magFilter,
         const WrapMode wrapMode, const float maxAnisotropy);
     SDL_GPUShader* loadShader(const std::filesystem::path& glslPath, const SDL_GPUShaderStage stage, const uint32_t samplers);
     t1_disable_copy_and_move(GPUBackend)
