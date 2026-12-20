@@ -22,7 +22,8 @@ public:
     virtual void setRenderTarget(const RenderTarget target) = 0;
     virtual void setProgram(const uintptr_t program, const Pipeline& pipeline) = 0;
     virtual void setTexture(const uintptr_t texture) = 0;
-    virtual void setView(const float (&matrix)[16]) = 0;
+    // clip = position * view.xy + view.zw  (scale x, scale y, offset x, offset y)
+    virtual void setView(const float (&view)[4]) = 0;
     virtual void setScissor(const bool enabled, const IntPoint pos, const IntPoint size) = 0;
     virtual void drawSprites(const Vertex* vertices, const size_t spriteCount) = 0;
     //
