@@ -15,7 +15,7 @@ GLBackend::GLBackend(const IntPoint size) : viewportSize(size) {
         throw std::runtime_error("GLAD initialization failed");
 
     glCreateBuffers(1, &uboView);
-    glNamedBufferData(uboView, sizeof(float[16]), nullptr, GL_DYNAMIC_DRAW);
+    glNamedBufferData(uboView, sizeof(float[4]), nullptr, GL_DYNAMIC_DRAW);
     constexpr unsigned int VIEW_SLOT = 0;
     glBindBufferBase(GL_UNIFORM_BUFFER, VIEW_SLOT, uboView);
 
@@ -130,8 +130,8 @@ void GLBackend::setTexture(const uintptr_t texture) {
     glBindTextureUnit(SLOT, static_cast<GLuint>(texture));
 }
 
-void GLBackend::setView(const float (&matrix)[16]) {
-    glNamedBufferSubData(uboView, 0, sizeof(matrix), matrix);
+void GLBackend::setView(const float (&view)[4]) {
+    glNamedBufferSubData(uboView, 0, sizeof(view), view);
 }
 
 void GLBackend::setScissor(const bool enabled, const IntPoint pos, const IntPoint size) {
