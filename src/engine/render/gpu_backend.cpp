@@ -11,7 +11,6 @@
 static debug::Logger logger("sdl_gpu");
 
 static constexpr SDL_GPUTextureFormat TARGET_FORMAT = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-static constexpr uint32_t MIN_VERTEX_CAPACITY = 1u << 20;
 
 [[noreturn]] static void fail(const char* what) {
     throw std::runtime_error(std::string("SDL_GPU: ") + what + ": " + SDL_GetError());
@@ -86,11 +85,24 @@ GPUBackend::GPUBackend(SDL_GPUDevice* device, SDL_Window* window, const IntPoint
     if (!lightmapSampler) fail("lightmap sampler");
 
     createTargets(size);
-    view[0] = view[5] = view[10] = view[15] = 1.f;
+
+    // Fixed size, enough for one full batch; a frame that needs more is split in flushChunk.
+    vertexCapacity = std::bit_ceil(Uint32(RenderGeometry::MAX_VERTICES * sizeof(Vertex)));
+    SDL_GPUBufferCreateInfo vertexInfo = {};
+    vertexInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    vertexInfo.size = vertexCapacity;
+    vertexBuffer = SDL_CreateGPUBuffer(device, &vertexInfo);
+    if (!vertexBuffer) fail("vertex buffer");
+    vertexTransfer = createTransfer(device, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, vertexCapacity);
     logger.info("SDL_GPU device created, driver: {}", SDL_GetGPUDeviceDriver(device));
 }
 
 GPUBackend::~GPUBackend() {
+    if (frameCmd) {
+        endPass();
+        SDL_CancelGPUCommandBuffer(frameCmd);
+    }
+    if (mappedVertices) SDL_UnmapGPUTransferBuffer(device, vertexTransfer);
     SDL_WaitForGPUIdle(device);
     destroyTargets();
     if (lightmapSampler)  SDL_ReleaseGPUSampler(device, lightmapSampler);
@@ -136,14 +148,28 @@ void GPUBackend::resize(const IntPoint newSize) {
     createTargets(newSize);
 }
 
+// Frame recording, no command list:
+//   frameCmd   - render passes, recorded right away in drawSprites
+//   upload cmd - one copy pass with the frame's vertices, created in endFrame
+// The upload is SUBMITTED before frameCmd, so the GPU runs it first even though
+// the draws were recorded earlier. vertexBuffer is therefore uploaded without
+// cycling: the draws already bound it, cycling would swap it under them.
+
 void GPUBackend::beginFrame() {
-    commands.clear();
-    frameVertices.clear();
+    if (frameCmd)
+        return; // frame already open
     target = RenderTarget::screen;
+    frameCmd = SDL_AcquireGPUCommandBuffer(device);
+    if (!frameCmd) {
+        logger.error("Failed to acquire command buffer: {}", SDL_GetError());
+        return;
+    }
+    sceneCleared = false;
+    mapVertices();
 }
 
-void GPUBackend::setView(const float (&matrix)[16]) {
-    std::memcpy(view, matrix, sizeof(view));
+void GPUBackend::setView(const float (&newView)[4]) {
+    std::memcpy(view, newView, sizeof(view));
 }
 
 void GPUBackend::setScissor(const bool enabled, const IntPoint pos, const IntPoint scissorSize) {
@@ -151,125 +177,132 @@ void GPUBackend::setScissor(const bool enabled, const IntPoint pos, const IntPoi
     scissor = SDL_Rect{ pos.x, pos.y, scissorSize.x, scissorSize.y };
 }
 
-void GPUBackend::drawSprites(const Vertex* vertices, const size_t spriteCount) {
-    if (!currentPipeline || !texture || spriteCount == 0)
-        return;
-    DrawCommand command;
-    command.target = target;
-    command.pipeline = currentPipeline;
-    command.texture = texture;
-    std::memcpy(command.view, view, sizeof(view));
-    command.scissor = scissor;
-    command.scissorOn = scissorOn;
-    command.firstVertex = uint32_t(frameVertices.size());
-    command.spriteCount = uint32_t(spriteCount);
-    commands.push_back(command);
-    frameVertices.insert(frameVertices.end(), vertices, vertices + spriteCount * 4);
+// cycle = true: the previous upload may still be reading this transfer buffer,
+// SDL hands out fresh memory instead of waiting.
+void GPUBackend::mapVertices() {
+    vertexCount = 0;
+    mappedVertices = static_cast<Vertex*>(SDL_MapGPUTransferBuffer(device, vertexTransfer, true));
+    if (!mappedVertices) fail("map vertex transfer buffer");
 }
 
-void GPUBackend::uploadVertices(SDL_GPUCommandBuffer* cmd) {
-    const Uint32 bytes = Uint32(frameVertices.size() * sizeof(Vertex));
-    if (bytes > vertexCapacity) {
-        if (vertexBuffer)   SDL_ReleaseGPUBuffer(device, vertexBuffer);
-        if (vertexTransfer) SDL_ReleaseGPUTransferBuffer(device, vertexTransfer);
-        vertexCapacity = std::max(MIN_VERTEX_CAPACITY, std::bit_ceil(bytes));
-
-        SDL_GPUBufferCreateInfo bufferInfo = {};
-        bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-        bufferInfo.size = vertexCapacity;
-        vertexBuffer = SDL_CreateGPUBuffer(device, &bufferInfo);
-        if (!vertexBuffer) fail("vertex buffer");
-        vertexTransfer = createTransfer(device, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, vertexCapacity);
+// Unmaps the transfer buffer and submits a copy pass that moves this chunk's vertices into vertexBuffer.
+void GPUBackend::submitVertices() {
+    if (!mappedVertices)
+        return;
+    SDL_UnmapGPUTransferBuffer(device, vertexTransfer);
+    mappedVertices = nullptr;
+    if (vertexCount == 0)
+        return;
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+    if (!cmd) {
+        logger.error("Failed to acquire upload command buffer: {}", SDL_GetError());
+        return;
     }
-    writeTransfer(device, vertexTransfer, frameVertices.data(), bytes, true);
-
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
     SDL_GPUTransferBufferLocation src = { vertexTransfer, 0 };
-    SDL_GPUBufferRegion dst = { vertexBuffer, 0, bytes };
-    SDL_UploadToGPUBuffer(copy, &src, &dst, true);
+    SDL_GPUBufferRegion dst = { vertexBuffer, 0, Uint32(vertexCount * sizeof(Vertex)) };
+    SDL_UploadToGPUBuffer(copy, &src, &dst, false);
     SDL_EndGPUCopyPass(copy);
+    SDL_SubmitGPUCommandBuffer(cmd);
 }
 
-// Draws commands[first, last); all of them share one render target.
-void GPUBackend::drawRange(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const size_t first, const size_t last) {
+void GPUBackend::endPass() {
+    if (pass)
+        SDL_EndGPURenderPass(pass);
+    pass = nullptr;
+}
+
+// Opens a render pass on the current target if the open one targets something else.
+// The scene is cleared by its first pass of the frame, later passes draw on top.
+// The lightmap is cleared by every pass, so light must be drawn in one run.
+void GPUBackend::ensurePass() {
+    if (pass && passTarget == target)
+        return;
+    endPass();
+    const bool isScreen = target == RenderTarget::screen;
+    pass = beginPass(frameCmd, isScreen ? sceneTexture : lightmapTexture, !(isScreen && sceneCleared));
+    passTarget = target;
+    sceneCleared = sceneCleared || isScreen;
+    boundPipeline = nullptr;
+
     SDL_GPUBufferBinding vertexBinding = { vertexBuffer, 0 };
     SDL_BindGPUVertexBuffers(pass, 0, &vertexBinding, 1);
     SDL_GPUBufferBinding indexBinding = { indexBuffer, 0 };
     SDL_BindGPUIndexBuffer(pass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+}
 
-    // Light sources don't read textures; the scene reads its texture + the lightmap.
-    const bool sampleTextures = commands[first].target == RenderTarget::screen;
+// The frame has more vertices than vertexBuffer holds: send what we have and continue in a new command buffer.
+void GPUBackend::flushChunk() {
+    endPass();
+    submitVertices();
+    SDL_SubmitGPUCommandBuffer(frameCmd);
+    frameCmd = SDL_AcquireGPUCommandBuffer(device);
+    if (!frameCmd) fail("command buffer");
+    mapVertices();
+}
+
+void GPUBackend::drawSprites(const Vertex* vertices, const size_t spriteCount) {
+    if (!frameCmd || !currentPipeline || !texture || spriteCount == 0)
+        return;
     const SDL_Rect full = { 0, 0, size.x, size.y };
-    SDL_GPUGraphicsPipeline* bound = nullptr;
-    for (size_t i = first; i < last; ++i) {
-        const DrawCommand& c = commands[i];
-        SDL_Rect rect = full;
-        if (c.scissorOn && !SDL_GetRectIntersection(&c.scissor, &full, &rect))
-            continue; // scissor is entirely off-screen
-        if (c.pipeline != bound) {
-            bound = c.pipeline;
-            SDL_BindGPUGraphicsPipeline(pass, bound);
-        }
-        SDL_SetGPUScissor(pass, &rect);
-        if (sampleTextures) {
-            const SDL_GPUTextureSamplerBinding samplers[2] = {
-                { c.texture->texture, c.texture->sampler }, { lightmapTexture, lightmapSampler } };
-            SDL_BindGPUFragmentSamplers(pass, 0, samplers, 2);
-        }
-        SDL_PushGPUVertexUniformData(cmd, 0, c.view, sizeof(c.view));
-        // 4 vertices / 6 indices per sprite; the shared index buffer always starts at 0,
-        // firstVertex shifts it onto this command's vertices.
-        SDL_DrawGPUIndexedPrimitives(pass, c.spriteCount * 6, 1, 0, Sint32(c.firstVertex), 0);
+    SDL_Rect rect = full;
+    if (scissorOn && !SDL_GetRectIntersection(&scissor, &full, &rect))
+        return; // scissor is entirely off-screen
+
+    const uint32_t count = uint32_t(spriteCount * 4);
+    if (count * sizeof(Vertex) > vertexCapacity) {
+        logger.error("drawSprites: {} sprites don't fit in the vertex buffer", spriteCount);
+        return;
     }
+    if ((vertexCount + count) * sizeof(Vertex) > vertexCapacity)
+        flushChunk();
+    std::memcpy(mappedVertices + vertexCount, vertices, count * sizeof(Vertex));
+
+    ensurePass();
+    if (currentPipeline != boundPipeline) {
+        boundPipeline = currentPipeline;
+        SDL_BindGPUGraphicsPipeline(pass, boundPipeline);
+    }
+    SDL_SetGPUScissor(pass, &rect);
+    // Light sources don't read textures; the scene reads its texture + the lightmap.
+    if (target == RenderTarget::screen) {
+        const SDL_GPUTextureSamplerBinding samplers[2] = {
+            { texture->texture, texture->sampler }, { lightmapTexture, lightmapSampler } };
+        SDL_BindGPUFragmentSamplers(pass, 0, samplers, 2);
+    }
+    SDL_PushGPUVertexUniformData(frameCmd, 0, view, sizeof(view));
+    // 4 vertices / 6 indices per sprite; the shared index buffer always starts at 0,
+    // vertexCount shifts it onto this draw's vertices.
+    SDL_DrawGPUIndexedPrimitives(pass, uint32_t(spriteCount * 6), 1, 0, Sint32(vertexCount), 0);
+    vertexCount += count;
 }
 
 void GPUBackend::endFrame() {
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
-    if (!cmd) {
-        logger.error("Failed to acquire command buffer: {}", SDL_GetError());
+    if (!frameCmd)
         return;
-    }
+    endPass();
+    if (!sceneCleared) // nothing was drawn to the scene this frame
+        SDL_EndGPURenderPass(beginPass(frameCmd, sceneTexture, true));
+    submitVertices(); // before frameCmd: its draws read these vertices
+
+    SDL_GPUCommandBuffer* cmd = frameCmd;
+    frameCmd = nullptr;
     SDL_GPUTexture* swapchain = nullptr;
     Uint32 swapchainW = 0, swapchainH = 0;
-    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain, &swapchainW, &swapchainH)) {
+    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain, &swapchainW, &swapchainH))
         logger.error("Failed to acquire swapchain texture: {}", SDL_GetError());
-        SDL_CancelGPUCommandBuffer(cmd);
-        return;
+    if (swapchain) { // null when the window is minimized
+        SDL_GPUBlitInfo blit = {};
+        blit.source.texture = sceneTexture;
+        blit.source.w = Uint32(size.x);
+        blit.source.h = Uint32(size.y);
+        blit.destination.texture = swapchain;
+        blit.destination.w = swapchainW;
+        blit.destination.h = swapchainH;
+        blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        blit.filter = SDL_GPU_FILTER_LINEAR;
+        SDL_BlitGPUTexture(cmd, &blit);
     }
-    if (!swapchain) {
-        SDL_SubmitGPUCommandBuffer(cmd);
-        return;
-    }
-
-    if (!frameVertices.empty())
-        uploadVertices(cmd);
-
-    // One render pass per run of commands with the same target.
-    // The scene is cleared only by its first pass, later scene passes draw on top.
-    // The lightmap is cleared by every pass, so light must be drawn in one run.
-    bool sceneCleared = false;
-    for (size_t i = 0, j; i < commands.size(); i = j) {
-        const bool isScreen = commands[i].target == RenderTarget::screen;
-        for (j = i; j < commands.size() && commands[j].target == commands[i].target; ++j) {}
-        SDL_GPURenderPass* pass = beginPass(cmd, isScreen ? sceneTexture : lightmapTexture, !(isScreen && sceneCleared));
-        drawRange(cmd, pass, i, j);
-        SDL_EndGPURenderPass(pass);
-        sceneCleared = sceneCleared || isScreen;
-    }
-    if (!sceneCleared) // nothing was drawn to the scene this frame
-        SDL_EndGPURenderPass(beginPass(cmd, sceneTexture, true));
-
-    SDL_GPUBlitInfo blit = {};
-    blit.source.texture = sceneTexture;
-    blit.source.w = Uint32(size.x);
-    blit.source.h = Uint32(size.y);
-    blit.destination.texture = swapchain;
-    blit.destination.w = swapchainW;
-    blit.destination.h = swapchainH;
-    blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-    blit.filter = SDL_GPU_FILTER_LINEAR;
-    SDL_BlitGPUTexture(cmd, &blit);
-
     if (!SDL_SubmitGPUCommandBuffer(cmd))
         logger.error("Failed to submit command buffer: {}", SDL_GetError());
 }
