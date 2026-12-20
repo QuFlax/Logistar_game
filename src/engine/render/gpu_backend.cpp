@@ -17,6 +17,36 @@ static constexpr uint32_t MIN_VERTEX_CAPACITY = 1u << 20;
     throw std::runtime_error(std::string("SDL_GPU: ") + what + ": " + SDL_GetError());
 }
 
+// CPU-visible staging buffer: the only way to get data into GPU buffers and textures.
+static SDL_GPUTransferBuffer* createTransfer(SDL_GPUDevice* device, const SDL_GPUTransferBufferUsage usage, const Uint32 bytes) {
+    SDL_GPUTransferBufferCreateInfo info = {};
+    info.usage = usage;
+    info.size = bytes;
+    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device, &info);
+    if (!transfer) fail("transfer buffer");
+    return transfer;
+}
+
+// cycle = true lets SDL hand out fresh memory if the GPU still reads the previous contents.
+static void writeTransfer(SDL_GPUDevice* device, SDL_GPUTransferBuffer* transfer,
+    const void* data, const Uint32 bytes, const bool cycle = false)
+{
+    void* mapped = SDL_MapGPUTransferBuffer(device, transfer, cycle);
+    if (!mapped) fail("map transfer buffer");
+    std::memcpy(mapped, data, bytes);
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+}
+
+// clear = false keeps what is already in the texture.
+static SDL_GPURenderPass* beginPass(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* texture, const bool clear) {
+    SDL_GPUColorTargetInfo color = {};
+    color.texture = texture;
+    color.clear_color = { 0.f, 0.f, 0.f, 1.f };
+    color.load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+    color.store_op = SDL_GPU_STOREOP_STORE;
+    return SDL_BeginGPURenderPass(cmd, &color, 1, nullptr);
+}
+
 GPUBackend::GPUBackend(SDL_GPUDevice* device, SDL_Window* window, const IntPoint size) :
     device(device), window(window), size(size), shaderFormats(SDL_GetGPUShaderFormats(device)) {
     static_assert(RenderGeometry::MAX_VERTICES <= 0x10000);
@@ -35,15 +65,8 @@ GPUBackend::GPUBackend(SDL_GPUDevice* device, SDL_Window* window, const IntPoint
     indexBuffer = SDL_CreateGPUBuffer(device, &bufferInfo);
     if (!indexBuffer) fail("index buffer");
 
-    SDL_GPUTransferBufferCreateInfo transferInfo = {};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = indexBytes;
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-    if (!transfer) fail("transfer buffer");
-    void* mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
-    if (!mapped) fail("map transfer buffer");
-    std::memcpy(mapped, indices.data(), indexBytes);
-    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_GPUTransferBuffer* transfer = createTransfer(device, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, indexBytes);
+    writeTransfer(device, transfer, indices.data(), indexBytes);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
@@ -70,8 +93,6 @@ GPUBackend::GPUBackend(SDL_GPUDevice* device, SDL_Window* window, const IntPoint
 GPUBackend::~GPUBackend() {
     SDL_WaitForGPUIdle(device);
     destroyTargets();
-    for (auto& [key, sampler] : samplerCache)
-        SDL_ReleaseGPUSampler(device, sampler);
     if (lightmapSampler)  SDL_ReleaseGPUSampler(device, lightmapSampler);
     if (indexBuffer)      SDL_ReleaseGPUBuffer(device, indexBuffer);
     if (vertexBuffer)     SDL_ReleaseGPUBuffer(device, vertexBuffer);
@@ -104,13 +125,7 @@ void GPUBackend::destroyTargets() {
 
 void GPUBackend::clearTexture(SDL_GPUTexture* clearedTexture) {
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
-    SDL_GPUColorTargetInfo color = {};
-    color.texture = clearedTexture;
-    color.clear_color = { 0.f, 0.f, 0.f, 1.f };
-    color.load_op = SDL_GPU_LOADOP_CLEAR;
-    color.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color, 1, nullptr);
-    SDL_EndGPURenderPass(pass);
+    SDL_EndGPURenderPass(beginPass(cmd, clearedTexture, true));
     SDL_SubmitGPUCommandBuffer(cmd);
 }
 
@@ -163,16 +178,10 @@ void GPUBackend::uploadVertices(SDL_GPUCommandBuffer* cmd) {
         bufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
         bufferInfo.size = vertexCapacity;
         vertexBuffer = SDL_CreateGPUBuffer(device, &bufferInfo);
-        SDL_GPUTransferBufferCreateInfo transferInfo = {};
-        transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        transferInfo.size = vertexCapacity;
-        vertexTransfer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-        if (!vertexBuffer || !vertexTransfer) fail("vertex buffers");
+        if (!vertexBuffer) fail("vertex buffer");
+        vertexTransfer = createTransfer(device, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, vertexCapacity);
     }
-    void* mapped = SDL_MapGPUTransferBuffer(device, vertexTransfer, true);
-    if (!mapped) fail("map vertex transfer buffer");
-    std::memcpy(mapped, frameVertices.data(), bytes);
-    SDL_UnmapGPUTransferBuffer(device, vertexTransfer);
+    writeTransfer(device, vertexTransfer, frameVertices.data(), bytes, true);
 
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
     SDL_GPUTransferBufferLocation src = { vertexTransfer, 0 };
@@ -181,39 +190,35 @@ void GPUBackend::uploadVertices(SDL_GPUCommandBuffer* cmd) {
     SDL_EndGPUCopyPass(copy);
 }
 
-void GPUBackend::drawRange(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass,
-    const size_t first, const size_t last, const RenderTarget passTarget)
-{
+// Draws commands[first, last); all of them share one render target.
+void GPUBackend::drawRange(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, const size_t first, const size_t last) {
     SDL_GPUBufferBinding vertexBinding = { vertexBuffer, 0 };
     SDL_BindGPUVertexBuffers(pass, 0, &vertexBinding, 1);
     SDL_GPUBufferBinding indexBinding = { indexBuffer, 0 };
     SDL_BindGPUIndexBuffer(pass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
 
+    // Light sources don't read textures; the scene reads its texture + the lightmap.
+    const bool sampleTextures = commands[first].target == RenderTarget::screen;
     const SDL_Rect full = { 0, 0, size.x, size.y };
     SDL_GPUGraphicsPipeline* bound = nullptr;
     for (size_t i = first; i < last; ++i) {
         const DrawCommand& c = commands[i];
         SDL_Rect rect = full;
-        if (c.scissorOn) {
-            const int x0 = std::clamp(c.scissor.x, 0, size.x);
-            const int y0 = std::clamp(c.scissor.y, 0, size.y);
-            const int x1 = std::clamp(c.scissor.x + c.scissor.w, 0, size.x);
-            const int y1 = std::clamp(c.scissor.y + c.scissor.h, 0, size.y);
-            if (x1 <= x0 || y1 <= y0)
-                continue;
-            rect = { x0, y0, x1 - x0, y1 - y0 };
-        }
+        if (c.scissorOn && !SDL_GetRectIntersection(&c.scissor, &full, &rect))
+            continue; // scissor is entirely off-screen
         if (c.program->pipeline != bound) {
             bound = c.program->pipeline;
             SDL_BindGPUGraphicsPipeline(pass, bound);
         }
         SDL_SetGPUScissor(pass, &rect);
-        SDL_GPUTextureSamplerBinding samplers[2] = {
-            { c.texture->texture, c.texture->sampler }, { lightmapTexture, lightmapSampler } };
-        const Uint32 samplerCount = passTarget == RenderTarget::lightmap ? 0 : 2;
-        if (samplerCount > 0)
-            SDL_BindGPUFragmentSamplers(pass, 0, samplers, samplerCount);
+        if (sampleTextures) {
+            const SDL_GPUTextureSamplerBinding samplers[2] = {
+                { c.texture->texture, c.texture->sampler }, { lightmapTexture, lightmapSampler } };
+            SDL_BindGPUFragmentSamplers(pass, 0, samplers, 2);
+        }
         SDL_PushGPUVertexUniformData(cmd, 0, c.view, sizeof(c.view));
+        // 4 vertices / 6 indices per sprite; the shared index buffer always starts at 0,
+        // firstVertex shifts it onto this command's vertices.
         SDL_DrawGPUIndexedPrimitives(pass, c.spriteCount * 6, 1, 0, Sint32(c.firstVertex), 0);
     }
 }
@@ -239,33 +244,20 @@ void GPUBackend::endFrame() {
     if (!frameVertices.empty())
         uploadVertices(cmd);
 
+    // One render pass per run of commands with the same target.
+    // The scene is cleared only by its first pass, later scene passes draw on top.
+    // The lightmap is cleared by every pass, so light must be drawn in one run.
     bool sceneCleared = false;
-    size_t i = 0;
-    while (i < commands.size()) {
-        const RenderTarget passTarget = commands[i].target;
-        size_t j = i;
-        while (j < commands.size() && commands[j].target == passTarget)
-            ++j;
-        const bool isScreen = passTarget == RenderTarget::screen;
-        SDL_GPUColorTargetInfo color = {};
-        color.texture = isScreen ? sceneTexture : lightmapTexture;
-        color.clear_color = { 0.f, 0.f, 0.f, 1.f };
-        color.load_op = (isScreen && sceneCleared) ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
-        color.store_op = SDL_GPU_STOREOP_STORE;
-        sceneCleared = sceneCleared || isScreen;
-        SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color, 1, nullptr);
-        drawRange(cmd, pass, i, j, passTarget);
+    for (size_t i = 0, j; i < commands.size(); i = j) {
+        const bool isScreen = commands[i].target == RenderTarget::screen;
+        for (j = i; j < commands.size() && commands[j].target == commands[i].target; ++j) {}
+        SDL_GPURenderPass* pass = beginPass(cmd, isScreen ? sceneTexture : lightmapTexture, !(isScreen && sceneCleared));
+        drawRange(cmd, pass, i, j);
         SDL_EndGPURenderPass(pass);
-        i = j;
+        sceneCleared = sceneCleared || isScreen;
     }
-    if (!sceneCleared) {
-        SDL_GPUColorTargetInfo color = {};
-        color.texture = sceneTexture;
-        color.clear_color = { 0.f, 0.f, 0.f, 1.f };
-        color.load_op = SDL_GPU_LOADOP_CLEAR;
-        color.store_op = SDL_GPU_STOREOP_STORE;
-        SDL_EndGPURenderPass(SDL_BeginGPURenderPass(cmd, &color, 1, nullptr));
-    }
+    if (!sceneCleared) // nothing was drawn to the scene this frame
+        SDL_EndGPURenderPass(beginPass(cmd, sceneTexture, true));
 
     SDL_GPUBlitInfo blit = {};
     blit.source.texture = sceneTexture;
@@ -280,8 +272,6 @@ void GPUBackend::endFrame() {
 
     if (!SDL_SubmitGPUCommandBuffer(cmd))
         logger.error("Failed to submit command buffer: {}", SDL_GetError());
-    commands.clear();
-    frameVertices.clear();
 }
 
 Image GPUBackend::readPixels() {
@@ -289,11 +279,7 @@ Image GPUBackend::readPixels() {
     const Uint32 bytes = Uint32(size.x) * Uint32(size.y) * CHANNELS;
     SDL_WaitForGPUIdle(device);
 
-    SDL_GPUTransferBufferCreateInfo info = {};
-    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    info.size = bytes;
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device, &info);
-    if (!transfer) fail("screenshot transfer buffer");
+    SDL_GPUTransferBuffer* transfer = createTransfer(device, SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, bytes);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
@@ -321,7 +307,7 @@ Image GPUBackend::readPixels() {
     return Image(size.x, size.y, CHANNELS, std::move(data));
 }
 
-static constexpr SDL_GPUFilter toMinFilter(const ScaleMode mode) noexcept {
+static constexpr SDL_GPUFilter toFilter(const ScaleMode mode) noexcept {
     switch (mode) {
     case ScaleMode::nearest:
     case ScaleMode::nearest_hard_mip:
@@ -356,20 +342,16 @@ static constexpr uint32_t calcMipLevels(const int width, const int height) noexc
     return maxDim > 0 ? static_cast<uint32_t>(std::bit_width(maxDim)) : 1;
 }
 
-SDL_GPUSampler* GPUBackend::getSampler(const ScaleMode minFilter, const ScaleMode magFilter,
+SDL_GPUSampler* GPUBackend::createSampler(const ScaleMode minFilter, const ScaleMode magFilter,
     const WrapMode wrapMode, const float maxAnisotropy)
 {
     const bool anisotropic = (minFilter == ScaleMode::anisotropic || magFilter == ScaleMode::anisotropic)
         && maxAnisotropy > 1.f;
     const float aniso = anisotropic ? std::min(maxAnisotropy, 16.f) : 1.f;
-    const SamplerKey key(minFilter, magFilter, wrapMode, aniso);
-    if (const auto it = samplerCache.find(key); it != samplerCache.end())
-        return it->second;
 
     SDL_GPUSamplerCreateInfo info = {};
-    info.min_filter = toMinFilter(minFilter);
-    info.mag_filter = (magFilter == ScaleMode::nearest || magFilter == ScaleMode::nearest_hard_mip
-        || magFilter == ScaleMode::nearest_smooth_mip) ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
+    info.min_filter = toFilter(minFilter);
+    info.mag_filter = toFilter(magFilter);
     info.mipmap_mode = toMipMode(minFilter);
     info.address_mode_u = info.address_mode_v = info.address_mode_w = toAddressMode(wrapMode);
     info.min_lod = 0.f;
@@ -378,7 +360,6 @@ SDL_GPUSampler* GPUBackend::getSampler(const ScaleMode minFilter, const ScaleMod
     info.max_anisotropy = aniso;
     SDL_GPUSampler* sampler = SDL_CreateGPUSampler(device, &info);
     if (!sampler) fail("sampler");
-    samplerCache.emplace(key, sampler);
     return sampler;
 }
 
@@ -419,15 +400,8 @@ uintptr_t GPUBackend::createTexture(const Image& image, const ScaleMode minFilte
     SDL_GPUTexture* gpuTexture = SDL_CreateGPUTexture(device, &info);
     if (!gpuTexture) fail("texture");
 
-    SDL_GPUTransferBufferCreateInfo transferInfo = {};
-    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    transferInfo.size = bytes;
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
-    if (!transfer) fail("texture transfer buffer");
-    void* mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
-    if (!mapped) fail("map texture transfer buffer");
-    std::memcpy(mapped, pixels, bytes);
-    SDL_UnmapGPUTransferBuffer(device, transfer);
+    SDL_GPUTransferBuffer* transfer = createTransfer(device, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
+    writeTransfer(device, transfer, pixels, bytes);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
@@ -447,13 +421,14 @@ uintptr_t GPUBackend::createTexture(const Image& image, const ScaleMode minFilte
     SDL_SubmitGPUCommandBuffer(cmd);
     SDL_ReleaseGPUTransferBuffer(device, transfer);
 
-    Texture* result = new Texture{ gpuTexture, getSampler(minFilter, magFilter, wrapMode, maxAnisotropy) };
+    Texture* result = new Texture{ gpuTexture, createSampler(minFilter, magFilter, wrapMode, maxAnisotropy) };
     return reinterpret_cast<uintptr_t>(result);
 }
 
 void GPUBackend::destroyTexture(const uintptr_t handle) {
     Texture* result = reinterpret_cast<Texture*>(handle);
     SDL_ReleaseGPUTexture(device, result->texture);
+    SDL_ReleaseGPUSampler(device, result->sampler);
     delete result;
 }
 
