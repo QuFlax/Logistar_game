@@ -152,11 +152,11 @@ void GPUBackend::setScissor(const bool enabled, const IntPoint pos, const IntPoi
 }
 
 void GPUBackend::drawSprites(const Vertex* vertices, const size_t spriteCount) {
-    if (!program || !texture || spriteCount == 0)
+    if (!currentPipeline || !texture || spriteCount == 0)
         return;
     DrawCommand command;
     command.target = target;
-    command.program = program;
+    command.pipeline = currentPipeline;
     command.texture = texture;
     std::memcpy(command.view, view, sizeof(view));
     command.scissor = scissor;
@@ -206,8 +206,8 @@ void GPUBackend::drawRange(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass, c
         SDL_Rect rect = full;
         if (c.scissorOn && !SDL_GetRectIntersection(&c.scissor, &full, &rect))
             continue; // scissor is entirely off-screen
-        if (c.program->pipeline != bound) {
-            bound = c.program->pipeline;
+        if (c.pipeline != bound) {
+            bound = c.pipeline;
             SDL_BindGPUGraphicsPipeline(pass, bound);
         }
         SDL_SetGPUScissor(pass, &rect);
@@ -533,11 +533,9 @@ uintptr_t GPUBackend::createProgram(const std::filesystem::path& vertexPath,
     SDL_ReleaseGPUShader(device, vertexShader);
     SDL_ReleaseGPUShader(device, fragmentShader);
     if (!gpuPipeline) fail("graphics pipeline");
-    return reinterpret_cast<uintptr_t>(new Program{ gpuPipeline, pipeline });
+    return reinterpret_cast<uintptr_t>(gpuPipeline);
 }
 
 void GPUBackend::destroyProgram(const uintptr_t handle) {
-    Program* result = reinterpret_cast<Program*>(handle);
-    SDL_ReleaseGPUGraphicsPipeline(device, result->pipeline);
-    delete result;
+    SDL_ReleaseGPUGraphicsPipeline(device, reinterpret_cast<SDL_GPUGraphicsPipeline*>(handle));
 }
