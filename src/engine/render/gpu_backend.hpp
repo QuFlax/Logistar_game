@@ -10,13 +10,9 @@ class GPUBackend final : public RenderBackend {
         SDL_GPUTexture* texture = nullptr;
         SDL_GPUSampler* sampler = nullptr;
     };
-    struct Program {
-        SDL_GPUGraphicsPipeline* pipeline = nullptr;
-        Pipeline info;
-    };
     struct DrawCommand {
         RenderTarget target;
-        const Program* program;
+        SDL_GPUGraphicsPipeline* pipeline;
         const Texture* texture;
         float view[16];
         SDL_Rect scissor;
@@ -40,7 +36,7 @@ class GPUBackend final : public RenderBackend {
     std::vector<Vertex> frameVertices;
     std::vector<DrawCommand> commands;
     RenderTarget target = RenderTarget::screen;
-    const Program* program = nullptr;
+    SDL_GPUGraphicsPipeline* currentPipeline = nullptr;
     const Texture* texture = nullptr;
     float view[16] = {};
     SDL_Rect scissor = {};
@@ -54,7 +50,7 @@ public:
     void beginFrame() final;
     void endFrame() final;
     void setRenderTarget(const RenderTarget newTarget) final { target = newTarget; }
-    void setProgram(const uintptr_t newProgram, const Pipeline&) final { program = reinterpret_cast<const Program*>(newProgram); }
+    void setProgram(const uintptr_t newProgram, const Pipeline&) final { currentPipeline = reinterpret_cast<SDL_GPUGraphicsPipeline*>(newProgram); }
     void setTexture(const uintptr_t newTexture) final { texture = reinterpret_cast<const Texture*>(newTexture); }
     void setView(const float (&matrix)[16]) final;
     void setScissor(const bool enabled, const IntPoint pos, const IntPoint scissorSize) final;
